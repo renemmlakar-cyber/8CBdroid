@@ -15,6 +15,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.contentDescription
@@ -32,6 +34,7 @@ import net.vash.ft8cbdroid.operate.*
 import net.vash.ft8cbdroid.core.CbCallsign
 import net.vash.ft8cbdroid.core.context.*
 import net.vash.ft8cbdroid.core.message.ManualPeer
+import net.vash.ft8cbdroid.core.message.ManualMessage
 import net.vash.ft8cbdroid.core.message.manualPeer
 import net.vash.ft8cbdroid.core.audio.*
 import net.vash.ft8cbdroid.core.message.UnpackResult
@@ -49,7 +52,7 @@ private val utcTime = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT).withZ
 
 data class ActivityMessage(val time: String, val message: String, val signal: String, val offset: Int,
     val detail: String, val peer: ManualPeer? = null, val context: CbActivityContext = CbActivityContext(),
-    val localDecode: LiveDecodeRow? = null)
+    val localDecode: LiveDecodeRow? = null, val dt: String = "—", val isTx: Boolean = false)
 
 /** Display selection only; the decoder still searches its complete audio passband. */
 fun isOnRxFrequency(offset: Int, rxHz: Int): Boolean = kotlin.math.abs(offset.toLong() - rxHz.toLong()) <= 25L
@@ -66,7 +69,8 @@ fun activityMessages(source: OperatingSource, capture: CaptureUiState, lan: LanU
                 if (RecordedDecodeFlag.UNKNOWN_HASH in row.decode.flags) add("Unknown hash")
                 if (RecordedDecodeFlag.AMBIGUOUS_HASH in row.decode.flags) add("Ambiguous hash")
             }.joinToString(" · "), manualPeer(row, ownCall),
-            (row.decode.message as? UnpackResult.Decoded)?.message?.let(CbOperatingContext::fromMessage) ?: CbActivityContext(), row)
+            (row.decode.message as? UnpackResult.Decoded)?.message?.let(CbOperatingContext::fromMessage) ?: CbActivityContext(), row,
+            String.format(Locale.ROOT, "%+.1f", row.decode.deltaTimeSeconds))
     } else lan.connection.decodes.asReversed().map { row ->
         val time = row.utcMillisOfDay?.let { String.format(Locale.ROOT, "%02d:%02d:%02d", it / 3_600_000, it / 60_000 % 60, it / 1000 % 60) } ?: "—"
         ActivityMessage(time, row.message.ifEmpty { "(empty message)" }, String.format(Locale.ROOT, "%+d", row.snr),
@@ -83,146 +87,141 @@ fun OperatePanel(station: StationSettingsUiState, source: OperatingSource, captu
     onView: (SpectrumView) -> Unit, spectrum: @Composable () -> Unit,
     profileName: String? = null, referenceFrequencyHz: Long = 27_265_000L, profileReady: Boolean = true,
     manual: ManualOperatingState = ManualOperatingState(), manualActions: ManualActions = ManualActions(),
-    workedCalls: Set<String> = emptySet(), workedAvailable: Boolean = false, pendingQsos: Int = 0) {
-    var sent by rememberSaveable { mutableStateOf(false) }
+    workedCalls: Set<String> = emptySet(), workedAvailable: Boolean = false, pendingQsos: Int = 0,
+    onStopTx: () -> Unit = {}) {
     var filterName by rememberSaveable { mutableStateOf(ActivityFilter.ALL.name) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
     var detail by remember { mutableStateOf<ActivityMessage?>(null) }
     LaunchedEffect(source) { detail = null }
+    val local = source == OperatingSource.LOCAL
     val filter = ActivityFilter.entries.firstOrNull { it.name == filterName } ?: ActivityFilter.ALL
-    val receiving = if (source == OperatingSource.LOCAL) capture.phase != CapturePhase.IDLE || capture.awaitingPermission else lan.active || lan.busy
-    val rows = remember(source, capture.live.rows, lan.connection.decodes, station.saved?.callsign) { activityMessages(source, capture, lan, station.saved?.callsign.orEmpty()) }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val stackHeader = maxWidth < 360.dp || LocalDensity.current.fontScale > 1.25f
-        val small = stackHeader || source == OperatingSource.LOCAL || maxHeight < 740.dp || LocalDensity.current.fontScale > 1.2f || capture.error != null || lan.error != null
-        Column(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxWidth().weight(1f).then(if (small) Modifier.verticalScroll(rememberScrollState()) else Modifier)
-            .padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+    val receiving = if (local) capture.phase != CapturePhase.IDLE || capture.awaitingPermission else lan.active || lan.busy
+    val ownCall = station.saved?.callsign.orEmpty()
+    val rows = remember(source, capture.live.rows, lan.connection.decodes, ownCall) { activityMessages(source, capture, lan, ownCall) }
+    val bandRows = rows.filter { it.context.matches(filter, ownCall, if (workedAvailable) workedCalls else emptySet()) }
+    val sentRows = if (local) manual.sent.map { entry ->
+        ActivityMessage(utcTime.format(java.time.Instant.ofEpochMilli(entry.utcMillis)), entry.text, "Tx",
+            entry.frequencyHz.roundToInt(), "${entry.route.label} · RF unconfirmed · reference dial ${entry.referenceDialHz} Hz", isTx = true)
+    } else emptyList()
+    // Messages near the RX marker, messages addressed to this station, and our own transmissions.
+    val rxRows = (rows.filter { (local && isOnRxFrequency(it.offset, capture.spectrumView.rxHz)) ||
+        it.context.matches(ActivityFilter.TO_ME, ownCall, emptySet()) } + sentRows).sortedBy { it.time }
+
+    Column(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { onDestination(AppDestination.PROFILES) }, modifier = Modifier.weight(1f), contentPadding = PaddingValues(0.dp)) {
-                    Text(if (profileReady) "Profile: ${profileName ?: "Default"}" else "Profiles need attention · open settings",
+                    Text(if (profileReady) "Profile: ${profileName ?: "Default"}" else "Profiles need attention",
                         style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                TextButton(onClick = { onDestination(AppDestination.LOGBOOK) }) {
-                    Text(if (pendingQsos > 0) "Logbook · $pendingQsos pending" else "Logbook")
-                }
-            }
-            if (source == OperatingSource.LOCAL) {
-                Text(routeSummary(source, capture, manual), style = MaterialTheme.typography.bodySmall, color = RadioColors.olive)
-                if (time.refreshWarning != null || !time.periodCorrected) {
-                    TextButton(onClick = { onDestination(AppDestination.TIME) },
-                        modifier = Modifier.semantics { contentDescription = "Time synchronization warning: ${time.refreshWarning ?: time.clockLabel()}" }) {
-                        Text(time.clockLabel(), color = MaterialTheme.colorScheme.error)
-                    }
-                }
-            }
-            @Composable
-            fun dialInfo(modifier: Modifier) {
-                Column(modifier) {
-                    Text("8CBdroid", style = MaterialTheme.typography.labelMedium,
-                        fontFamily = FontFamily.Monospace, color = RadioColors.gold)
-                    val dial = if (source == OperatingSource.LOCAL) String.format(Locale.ROOT, "%.3f", referenceFrequencyHz / 1_000_000.0) else lan.connection.status?.let {
-                        String.format(Locale.ROOT, "%.3f", it.dialFrequencyHz / 1_000_000.0)
-                    } ?: "—"
-                    Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(dial, fontSize = 28.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Medium)
-                        Text("MHz / ${if (source == OperatingSource.LOCAL) "FT8" else lan.connection.status?.mode?.ifBlank { "—" } ?: "—"}",
-                            Modifier.padding(bottom = 4.dp), style = MaterialTheme.typography.labelSmall, color = RadioColors.muted)
-                    }
-                    Text(if (source == OperatingSource.LOCAL) "PROFILE REFERENCE DIAL" else "DESKTOP DIAL · READ ONLY",
-                        style = MaterialTheme.typography.labelSmall, color = RadioColors.muted)
-                }
-            }
-            @Composable
-            fun stationInfo() {
-                Column(horizontalAlignment = if (stackHeader) Alignment.Start else Alignment.End) {
-                    TextButton(onClick = { onDestination(AppDestination.STATION) }, contentPadding = PaddingValues(horizontal = 4.dp)) {
-                        Text(station.saved?.callsign?.takeIf { it.isNotBlank() } ?: "Set station")
-                        station.saved?.grid?.takeIf { it.isNotBlank() }?.let { Text(" / $it", color = RadioColors.muted, style = MaterialTheme.typography.labelSmall) }
-                    }
-                    Text(if (!receiving) "RX IDLE" else if (source == OperatingSource.LAN) {
-                        if (lan.connection.status?.transmitting == true) "DESKTOP TX"
-                        else if (lan.connection.phase == LanPhase.CONNECTED) "LAN CONNECTED" else "LISTENING"
-                    } else if (capture.decodeLive) "RECEIVING" else "MONITORING",
-                        style = MaterialTheme.typography.labelMedium, color = if (receiving) RadioColors.olive else RadioColors.muted)
-                    if (source == OperatingSource.LOCAL && manual.autoSequence.calling &&
-                        (manual.autoSequence.active || manual.autoSequence.cqTransmissions > 0))
-                        Text("CQ ${manual.autoSequence.cqTransmissions}/20", style = MaterialTheme.typography.labelSmall, color = RadioColors.olive)
-                }
-            }
-            if (stackHeader) {
-                dialInfo(Modifier.fillMaxWidth())
-                stationInfo()
-            } else Row(verticalAlignment = Alignment.CenterVertically) {
-                dialInfo(Modifier.weight(1f))
-                stationInfo()
+                TextButton(onClick = { onDestination(AppDestination.AUDIO) }) { Text("Audio") }
+                TextButton(onClick = { onDestination(AppDestination.SETTINGS) }) { Text("Settings") }
             }
             Surface(shape = MaterialTheme.shapes.small, border = BorderStroke(1.dp, RadioColors.line)) {
-                Box(Modifier.padding(6.dp)) {
-                    if (source == OperatingSource.LOCAL) spectrum() else Box(Modifier.fillMaxWidth().height(108.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.padding(4.dp)) {
+                    if (local) spectrum() else Box(Modifier.fillMaxWidth().height(108.dp), contentAlignment = Alignment.Center) {
                         Text("LAN carries messages, not waterfall audio.", style = MaterialTheme.typography.bodySmall, color = RadioColors.muted)
                     }
-                    TextButton(onClick = { onDestination(if (source == OperatingSource.LOCAL) AppDestination.CAPTURE else AppDestination.LAN) },
+                    TextButton(onClick = { onDestination(if (local) AppDestination.CAPTURE else AppDestination.LAN) },
                         modifier = Modifier.align(Alignment.TopEnd).background(RadioColors.background.copy(alpha = .9f), MaterialTheme.shapes.small),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
-                        Text(if (source == OperatingSource.LOCAL) "Expand ↗" else "Connection ↗", style = MaterialTheme.typography.labelMedium)
+                        Text(if (local) "Expand ↗" else "Connection ↗", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
-            if (CbCallsign.isValid(manual.peer) && source == OperatingSource.LOCAL) {
-                val division = CbCountries.lookup(manual.peer)
-                Text("Peer country: CB ${division?.prefix ?: "—"} · ${division?.countryName ?: "Country unknown"}",
-                    style = MaterialTheme.typography.labelSmall, color = RadioColors.muted)
+            DecodeWindow("Band Activity", bandRows, 230.dp, ownCall, { detail = it },
+                manualActions.answerDecode, local && !manual.busy && !manual.autoSequence.active,
+                action = "Show: ${filter.name.replace('_', ' ')}", onAction = {
+                    val choices = ActivityFilter.entries.filter { it != ActivityFilter.WORKED || workedAvailable }
+                    filterName = choices[(choices.indexOf(filter) + 1) % choices.size].name
+                })
+            DecodeWindow("Rx Frequency", rxRows, 150.dp, ownCall, { detail = it },
+                manualActions.answerDecode, local && !manual.busy && !manual.autoSequence.active)
+
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                WsjtButton("Log QSO", true, Modifier.weight(1f)) { onDestination(AppDestination.LOGBOOK) }
+                WsjtButton("Stop", receiving || manual.busy || manual.armed, Modifier.weight(1f), onClick = onStop)
+                WsjtButton("Monitor", receiving || (profileReady && if (local) capture.canStart else lan.canStart),
+                    Modifier.weight(1f), if (receiving) Color(0xFF39D353) else null) { if (!receiving) onReceive() }
             }
-            ActivityLog(rows, sent, { sent = it }, source,
-                if (small) Modifier.fillMaxWidth().height(420.dp) else Modifier.fillMaxWidth().weight(1f), onView, capture.spectrumView,
-                manual.sent.map { entry -> ActivityMessage(utcTime.format(java.time.Instant.ofEpochMilli(entry.utcMillis)), entry.text,
-                    "—", entry.frequencyHz.roundToInt(), "${entry.route.label} · RF unconfirmed · reference dial ${entry.referenceDialHz} Hz") },
-                { detail = it }, manualActions.selectPeer, filter, { filterName = it.name }, station.saved?.callsign.orEmpty(), workedCalls, workedAvailable,
-                manualActions.answerDecode, !manual.busy && !manual.autoSequence.active)
-            (if (source == OperatingSource.LOCAL) capture.error else lan.error ?: lan.connection.error)?.let {
-                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                WsjtButton("Enable Tx", local && !manual.busy && (manual.armed || manual.canArm), Modifier.weight(1f),
+                    if (manual.armed) Color(0xFFFF5252) else null, manualActions.enable)
+                WsjtButton("Halt Tx", local && manual.hasTxOperation, Modifier.weight(1f), onClick = onStopTx)
+                WsjtButton("Tune", local && manual.route.acoustic && manual.available && !manual.busy && manual.outputId != null,
+                    Modifier.weight(1f), if (manual.phase == ManualPhase.TONE) Color(0xFFFF5252) else null, manualActions.tone)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                OffsetField("RX Hz", capture.spectrumView.rxHz, source == OperatingSource.LOCAL, Modifier.weight(1f)) {
+            if (pendingQsos > 0) Text("Logbook · $pendingQsos pending", style = MaterialTheme.typography.labelSmall, color = RadioColors.gold)
+
+            val dial = if (local) referenceFrequencyHz else lan.connection.status?.dialFrequencyHz
+            Surface(color = Color.Black, shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(dial?.let { String.format(Locale.ROOT, "%.3f MHz", it / 1_000_000.0) } ?: "— MHz",
+                        fontSize = 30.sp, fontFamily = FontFamily.Monospace, color = Color(0xFFFFE600))
+                    TextButton(onClick = { onDestination(AppDestination.STATION) }) {
+                        Text(if (ownCall.isBlank()) "Set station" else "$ownCall  ${station.saved?.grid.orEmpty()}", color = Color.White)
+                    }
+                }
+            }
+            if (local && (time.refreshWarning != null || !time.periodCorrected)) {
+                TextButton(onClick = { onDestination(AppDestination.TIME) }) {
+                    Text(time.clockLabel(), color = MaterialTheme.colorScheme.error)
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OffsetField("Rx Hz", capture.spectrumView.rxHz, local, Modifier.weight(1f)) {
                     onView(capture.spectrumView.copy(cursor = OffsetCursor.RX).select(it.toFloat()))
                 }
-                OutlinedTextField(value = if (source == OperatingSource.LOCAL) manual.frequency else "—", onValueChange = manualActions.frequency,
-                    label = { Text("TX Hz") }, singleLine = true, enabled = source == OperatingSource.LOCAL,
+                OutlinedTextField(value = if (local) manual.frequency else "—", onValueChange = manualActions.frequency,
+                    label = { Text("Tx Hz") }, singleLine = true, enabled = local,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.weight(1f))
-                Surface(color = RadioColors.panel, shape = MaterialTheme.shapes.small, border = BorderStroke(1.dp, RadioColors.line)) {
-                    Text(if (source == OperatingSource.LAN) "LOCAL TX OFF" else if (manual.busy) when (manual.phase) {
-                        ManualPhase.CALIBRATING -> "CALIBRATING"
-                        ManualPhase.GENERATING -> "ENCODING"
-                        ManualPhase.WAITING -> "TX QUEUED"
-                        ManualPhase.PLAYING -> "TX AUDIO"
-                        ManualPhase.TONE -> "TEST TONE"
-                        ManualPhase.TIME_SYNC -> "TIME SYNC"
-                        else -> "CLEANUP"
-                    } else if (manual.armed) "TX ARMED" else "TX OFF", Modifier.padding(10.dp), style = MaterialTheme.typography.labelMedium, color = RadioColors.muted)
+            }
+            if (local) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(manual.peer, manualActions.peer, label = { Text("DX Call") }, singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(manual.report, manualActions.report, label = { Text("Report") }, singleLine = true, modifier = Modifier.weight(1f))
                 }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Button(onClick = onReceive, enabled = profileReady && !receiving && if (source == OperatingSource.LOCAL) capture.canStart else lan.canStart,
-                    modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Start RX") }
-                OutlinedButton(onClick = onStop, enabled = receiving || manual.busy || manual.armed, modifier = Modifier.weight(.7f), contentPadding = PaddingValues(horizontal = 6.dp)) { Text("Stop") }
-                OutlinedButton(onClick = manualActions.enable, enabled = source == OperatingSource.LOCAL && !manual.busy && (manual.armed || manual.canArm), modifier = Modifier.weight(1f), contentPadding = PaddingValues(horizontal = 6.dp)) { Text(if (manual.armed) "Disable TX" else "Enable TX") }
-            }
-            if (source == OperatingSource.LOCAL) {
+                if (CbCallsign.isValid(manual.peer)) {
+                    val division = CbCountries.lookup(manual.peer)
+                    Text("DX country: CB ${division?.prefix ?: "—"} · ${division?.countryName ?: "Country unknown"}",
+                        style = MaterialTheme.typography.labelSmall, color = RadioColors.muted)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = manual.period == SlotPeriod.EVEN, onClick = { manualActions.period(SlotPeriod.EVEN) }, label = { Text("Tx even") })
+                    FilterChip(selected = manual.period == SlotPeriod.ODD, onClick = { manualActions.period(SlotPeriod.ODD) }, label = { Text("Tx odd") })
+                }
+                // Same order as the Tx1-Tx6 standard messages on the desktop.
+                listOf(ManualMessage.REPLY, ManualMessage.REPORT, ManualMessage.ROGER,
+                    ManualMessage.RR73, ManualMessage.SIGNOFF, ManualMessage.CQ).forEachIndexed { index, choice ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = manual.choice == choice, onClick = { manualActions.choose(choice) })
+                        Text("Tx${index + 1}", Modifier.width(34.dp), style = MaterialTheme.typography.labelMedium)
+                        Text(manual.templates[choice] ?: choice.label, fontFamily = FontFamily.Monospace,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Button(onClick = manualActions.send, enabled = manual.armed && !manual.busy, modifier = Modifier.fillMaxWidth()) { Text("Send one slot") }
                 manual.queuedUtcMillis?.let { Text("Queued UTC: ${java.time.Instant.ofEpochMilli(it)}", style = MaterialTheme.typography.bodySmall) }
                 manual.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 manual.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                manual.validation?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = RadioColors.muted) }
                 if (manual.route.cat) Text("CAT PTT · ${manual.referenceDialHz} Hz · Send and AutoSeq key the radio",
                     color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
-                Button(onClick = manualActions.send, enabled = manual.armed && !manual.busy, modifier = Modifier.fillMaxWidth()) { Text("Send one slot") }
-                TextButton(onClick = onMonitor, enabled = profileReady && !receiving && capture.canStart) { Text("Monitor") }
-                ManualOperatingPanel(manual, manualActions)
+                TextButton(onClick = { showSettings = !showSettings }) { Text(if (showSettings) "Hide Tx settings" else "Tx settings and AutoSeq") }
+                if (showSettings) {
+                    TextButton(onClick = onMonitor, enabled = profileReady && !receiving && capture.canStart) { Text("Listen without decoding") }
+                    ManualOperatingPanel(manual, manualActions)
+                }
             } else Text("Local audio TX is disabled in LAN mode.", style = MaterialTheme.typography.bodySmall)
-            // The correction remains explicit; this summary never implies system-clock synchronization.
+            (if (local) capture.error else lan.error ?: lan.connection.error)?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+            if (local) Text(routeSummary(source, capture, manual), style = MaterialTheme.typography.bodySmall, color = RadioColors.olive)
             Text(time.sourceDescription, style = MaterialTheme.typography.labelSmall, color = RadioColors.muted,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Ft8PeriodStrip(time)
-        }
     }
     detail?.let { row ->
         AlertDialog(onDismissRequest = { detail = null }, title = { Text("Message details") }, text = {
@@ -230,10 +229,10 @@ fun OperatePanel(station: StationSettingsUiState, source: OperatingSource, captu
                 Text(row.message, fontFamily = FontFamily.Monospace)
                 Text("UTC ${row.time} · ${row.signal} dB · ${row.offset} Hz")
                 Text(row.detail)
-                if (!sent) countryLabel(row.context).takeIf { it.isNotEmpty() }?.let { Text(it) }
+                if (!row.isTx) countryLabel(row.context).takeIf { it.isNotEmpty() }?.let { Text(it) }
             }
         }, confirmButton = { TextButton(onClick = { detail = null }) { Text("Close") } }, dismissButton = {
-            if (!sent && source == OperatingSource.LOCAL) Row {
+            if (!row.isTx && local) Row {
                 TextButton(onClick = {
                     onView(capture.spectrumView.copy(cursor = OffsetCursor.RX).select(row.offset.toFloat())); detail = null
                 }) { Text("→ RX") }
@@ -253,79 +252,48 @@ private fun OffsetField(label: String, value: Int, enabled: Boolean, modifier: M
         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace))
 }
 
+@Composable
+private fun WsjtButton(label: String, enabled: Boolean, modifier: Modifier, active: Color? = null, onClick: () -> Unit) {
+    Button(onClick = onClick, enabled = enabled, modifier = modifier, shape = MaterialTheme.shapes.small,
+        contentPadding = PaddingValues(horizontal = 4.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = active ?: Color(0xFFE6E6E6), contentColor = Color.Black)) {
+        Text(label, maxLines = 1)
+    }
+}
+
+/** A white decode list in the style of the desktop: green CQ, red for this station, yellow Tx. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun ActivityLog(rows: List<ActivityMessage>, sent: Boolean, onSent: (Boolean) -> Unit,
-    source: OperatingSource, modifier: Modifier, onView: (SpectrumView) -> Unit, view: SpectrumView, sentRows: List<ActivityMessage> = emptyList(), onOpen: (ActivityMessage) -> Unit = {}, onPeer: (ManualPeer) -> Unit = {},
-    filter: ActivityFilter = ActivityFilter.ALL, onFilter: (ActivityFilter) -> Unit = {}, ownCall: String = "",
-    workedCalls: Set<String> = emptySet(), workedAvailable: Boolean = false,
-    onAnswer: (LiveDecodeRow) -> Unit = {}, canAnswer: Boolean = false) {
-    val filtered = rows.filter { it.context.matches(filter, ownCall, if (workedAvailable) workedCalls else emptySet()) }
-    val visible = if (sent) sentRows else filtered
-    Surface(modifier, shape = MaterialTheme.shapes.small, border = BorderStroke(1.dp, RadioColors.line)) {
-        Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TextButton(onClick = { onSent(false) }, contentPadding = PaddingValues(horizontal = 4.dp)) {
-                    Text(if (filter == ActivityFilter.ALL) "Received ${rows.size}" else "Received ${filtered.size}/${rows.size}", color = if (!sent) RadioColors.gold else RadioColors.muted)
-                }
-                TextButton(onClick = { onSent(true) }, contentPadding = PaddingValues(horizontal = 4.dp)) {
-                    Text("Sent ${sentRows.size}", color = if (sent) RadioColors.gold else RadioColors.muted)
-                }
-                Spacer(Modifier.weight(1f))
-                Text(if (source == OperatingSource.LOCAL) "LOCAL" else "LAN", style = MaterialTheme.typography.labelSmall, color = RadioColors.olive)
-            }
-            if (!sent) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for ((choice, label) in listOf(ActivityFilter.ALL to "All", ActivityFilter.CQ to "CQ", ActivityFilter.TO_ME to "To me")) {
-                        FilterChip(selected = filter == choice, onClick = { onFilter(choice) }, label = { Text(label) })
-                    }
-                    FilterChip(selected = filter == ActivityFilter.WORKED, enabled = workedAvailable,
-                        onClick = { onFilter(ActivityFilter.WORKED) }, label = { Text("Worked") },
-                        modifier = Modifier.semantics { contentDescription = "Show senders saved in this station's QSO log" })
-                }
-            }
-            HorizontalDivider(color = RadioColors.line)
-            if (visible.isEmpty()) Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(if (sent) "No transmitted messages" else if (rows.isNotEmpty()) "No messages match this filter" else "Listening starts here", style = MaterialTheme.typography.bodyMedium)
-                    Text(if (sent) "Only completed audio slots appear here; this is not a QSO log." else if (rows.isNotEmpty()) "Choose All to show every received message." else "${if (source == OperatingSource.LOCAL) "Start RX after time synchronization" else "Start RX to listen for a desktop"}.",
-                        style = MaterialTheme.typography.bodySmall, color = RadioColors.muted)
-                }
-            } else {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp)) {
-                    Text("UTC", Modifier.width(54.dp), style = MaterialTheme.typography.labelSmall, color = RadioColors.muted)
-                    Text("dB", Modifier.width(30.dp), style = MaterialTheme.typography.labelSmall, color = RadioColors.muted)
-                    Text("Hz", Modifier.width(36.dp), style = MaterialTheme.typography.labelSmall, color = RadioColors.muted)
-                    Text("Message · tap for details", style = MaterialTheme.typography.labelSmall, color = RadioColors.muted)
-                }
+private fun DecodeWindow(title: String, rows: List<ActivityMessage>, height: Dp, ownCall: String,
+    onOpen: (ActivityMessage) -> Unit, onAnswer: (LiveDecodeRow) -> Unit, canAnswer: Boolean,
+    action: String? = null, onAction: () -> Unit = {}) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text(title, style = MaterialTheme.typography.titleMedium)
+            action?.let { TextButton(onClick = onAction) { Text(it, style = MaterialTheme.typography.labelMedium) } }
+        }
+        Surface(Modifier.fillMaxWidth().height(height), color = Color.White, contentColor = Color.Black,
+            border = BorderStroke(1.dp, RadioColors.line)) {
+            Column {
+                Text("  UTC     dB   DT   Freq   Message", Modifier.fillMaxWidth().background(Color(0xFFDDDDDD)).padding(horizontal = 4.dp),
+                    fontFamily = FontFamily.Monospace, fontSize = 11.sp, maxLines = 1)
                 LazyColumn(Modifier.fillMaxWidth().weight(1f)) {
-                    itemsIndexed(visible) { _, row ->
-                        val onRx = !sent && source == OperatingSource.LOCAL && isOnRxFrequency(row.offset, view.rxHz)
-                        val answer = row.localDecode?.takeIf { !sent && source == OperatingSource.LOCAL && canAnswer && row.peer != null }
-                        Row(Modifier.fillMaxWidth()
-                            .background(if (onRx) RadioColors.olive.copy(alpha = .18f) else androidx.compose.ui.graphics.Color.Transparent)
+                    itemsIndexed(rows) { _, row ->
+                        val color = when {
+                            row.isTx -> Color(0xFFFFFF66)
+                            row.context.matches(ActivityFilter.TO_ME, ownCall, emptySet()) -> Color(0xFFFF8080)
+                            row.context.matches(ActivityFilter.CQ, ownCall, emptySet()) -> Color(0xFF80FF80)
+                            else -> Color.White
+                        }
+                        val answer = row.localDecode?.takeIf { canAnswer && row.peer != null }
+                        val line = String.format(Locale.ROOT, "%s %3s %4s %4d %s",
+                            row.time.replace(":", ""), row.signal, row.dt, row.offset, row.message)
+                        Text(line, Modifier.fillMaxWidth().background(color)
                             .combinedClickable(onClickLabel = "Open message details", onClick = { onOpen(row) },
                                 onLongClickLabel = answer?.let { "Answer ${row.peer?.callsign} with AutoSeq" },
                                 onLongClick = answer?.let { { onAnswer(it) } })
-                            .semantics(mergeDescendants = true) {
-                                selected = onRx
-                                contentDescription = listOf("Message: ${row.message}; UTC ${row.time}, ${row.signal} dB, ${row.offset} Hz",
-                                    countryLabel(row.context), row.detail, if (onRx) "On RX frequency" else "").filter { it.isNotEmpty() }.joinToString("; ")
-                                if (!sent && source == OperatingSource.LOCAL) customActions = buildList {
-                                    add(CustomAccessibilityAction("→ RX") { onView(view.copy(cursor = OffsetCursor.RX).select(row.offset.toFloat())); true })
-                                    row.peer?.let { peer -> add(CustomAccessibilityAction("Use peer") { onPeer(peer); true }) }
-                                }
-                            }.padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(row.time, Modifier.width(54.dp), fontSize = 10.sp, lineHeight = 18.sp,
-                                fontFamily = FontFamily.Monospace, color = RadioColors.muted, maxLines = 1)
-                            Text(row.signal, Modifier.width(30.dp), fontSize = 10.sp, lineHeight = 18.sp,
-                                fontFamily = FontFamily.Monospace, color = RadioColors.olive, maxLines = 1)
-                            Text(row.offset.toString(), Modifier.width(36.dp), fontSize = 10.sp, lineHeight = 18.sp,
-                                fontFamily = FontFamily.Monospace, color = RadioColors.muted, maxLines = 1)
-                            Text(row.message, Modifier.weight(1f), fontSize = 12.sp, lineHeight = 18.sp,
-                                fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        HorizontalDivider(color = RadioColors.line)
+                            .padding(horizontal = 4.dp, vertical = 3.dp),
+                            fontFamily = FontFamily.Monospace, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }

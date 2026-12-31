@@ -557,7 +557,7 @@ fun EightCbApp(
                         profileName = profiles.applied?.name, referenceFrequencyHz = profiles.applied?.referenceFrequencyHz ?: 27_265_000L,
                         profileReady = profiles.ready, manual = manual, manualActions = manualActions,
                         workedCalls = logbook.snapshot.workedCalls(station.saved?.callsign.orEmpty()),
-                        workedAvailable = logbook.workedAvailable, pendingQsos = pending)
+                        workedAvailable = logbook.workedAvailable, pendingQsos = pending, onStopTx = onStopTx)
                     AppDestination.CHAT -> chatContent { navigate(AppDestination.STATION) }
                     else -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                         .padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
